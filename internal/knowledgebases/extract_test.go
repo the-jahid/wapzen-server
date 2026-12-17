@@ -225,12 +225,11 @@ func TestExtractTextRejections(t *testing.T) {
 	}
 }
 
-// The legacy .doc message has to say what to do about it, since "unsupported"
-// alone reads as a bug to somebody whose file plainly is a Word document.
-func TestExtractTextLegacyDocExplainsItself(t *testing.T) {
+// A .doc is read now; one that is not a Word file is the caller's to fix.
+func TestExtractTextUnreadableDoc(t *testing.T) {
 	_, err := ExtractText("policy.doc", []byte{0xD0, 0xCF})
-	if err == nil || !strings.Contains(err.Error(), ".docx") {
-		t.Fatalf("error = %v, want it to point at .docx", err)
+	if !errors.Is(err, ErrUnsupportedFileType) || !strings.Contains(err.Error(), ".doc document") {
+		t.Fatalf("error = %v, want an unreadable .doc document", err)
 	}
 }
 

@@ -65,7 +65,16 @@ var extractorsByExtension = map[string]extractor{
 	".html":     extractHTML,
 	".htm":      extractHTML,
 	".docx":     extractDOCX,
+	".doc":      extractDOC,
 	".pdf":      extractPDF,
+	".xlsx":     extractXLSX,
+	".xls":      extractXLS,
+	".pptx":     extractPPTX,
+	".png":      extractImage(".png"),
+	".jpg":      extractImage(".jpg"),
+	".jpeg":     extractImage(".jpeg"),
+	".webp":     extractImage(".webp"),
+	".gif":      extractImage(".gif"),
 }
 
 // SupportedFileExtensions lists the extensions ExtractText accepts, sorted so
@@ -91,12 +100,6 @@ func ExtractText(filename string, data []byte) (string, error) {
 
 	extract, ok := extractorsByExtension[extension]
 	if !ok {
-		// .doc is called out separately: it is not a variant of .docx but an
-		// entirely different binary format, and "convert it" is the actionable
-		// answer a bare "unsupported" would not give.
-		if extension == ".doc" {
-			return "", fmt.Errorf("%w: legacy .doc files cannot be read; save the document as .docx or .pdf", ErrUnsupportedFileType)
-		}
 		if extension == "" {
 			return "", fmt.Errorf("%w: the file has no extension, so its format cannot be determined", ErrUnsupportedFileType)
 		}
@@ -212,9 +215,9 @@ func extractHTML(data []byte) (string, error) {
 // XML parts, so this needs no dependency: the document body is one entry in it,
 // and the runs of text inside are what a reader sees.
 func extractDOCX(data []byte) (string, error) {
-	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	archive, err := openZip(data, ".docx archive")
 	if err != nil {
-		return "", fmt.Errorf("%w: the file is not a readable .docx archive", ErrUnsupportedFileType)
+		return "", err
 	}
 
 	var document *zip.File

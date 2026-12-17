@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -53,7 +54,7 @@ type addKnowledgeBaseSourcesRequest struct {
 //
 // AddSources godoc
 // @Summary      Add Knowledge Base Sources
-// @Description  Adds sources to an existing knowledge base owned by the authenticated user and indexes them into its vector-store namespace. Sources arrive one of two ways. A JSON body carries raw texts in knowledge_base_texts. A multipart/form-data body uploads documents in repeated "files" parts, optionally named by repeated "titles" parts (the nth title belongs to the nth file, and a blank or missing one falls back to the filename); the server extracts the text from each upload — .txt, .md, .csv, .tsv, .json, .yaml, .xml, .log, .rst, .html, .docx and .pdf are read — so nothing is parsed client-side. Either way the resulting text is chunked using the knowledge base's own max_chunk_size and min_chunk_size, embedded, and written under its namespace_id with the source title as the record id; a source that splits into several chunks stores the first under the title and the rest under "<title>#2", "<title>#3" and so on. Titles must be printable ASCII, must not contain '#', and must be unique within the knowledge base. Indexing runs synchronously, so the knowledge base is returned already at status complete with the new sources attached. knowledge_base_urls and the JSON knowledge_base_files (file_url) form are still rejected: urls have no fetcher yet, and a file is uploaded rather than linked. The request is all-or-nothing — a failure to index leaves the knowledge base exactly as it was, at status error.
+// @Description  Adds sources to an existing knowledge base owned by the authenticated user and indexes them into its vector-store namespace. Sources arrive one of two ways. A JSON body carries raw texts in knowledge_base_texts. A multipart/form-data body uploads documents in repeated "files" parts, optionally named by repeated "titles" parts (the nth title belongs to the nth file, and a blank or missing one falls back to the filename); the server extracts the text from each upload — .txt, .md, .csv, .tsv, .json, .yaml, .xml, .log, .rst, .html, .docx, .doc, .pdf, .xlsx, .xls and .pptx are read, and images (.png, .jpg, .jpeg, .webp, .gif) are read by a vision model that copies out their text — so nothing is parsed client-side. Either way the resulting text is chunked using the knowledge base's own max_chunk_size and min_chunk_size, embedded, and written under its namespace_id with the source title as the record id; a source that splits into several chunks stores the first under the title and the rest under "<title>#2", "<title>#3" and so on. Titles must be printable ASCII, must not contain '#', and must be unique within the knowledge base. Indexing runs synchronously, so the knowledge base is returned already at status complete with the new sources attached. knowledge_base_urls and the JSON knowledge_base_files (file_url) form are still rejected: urls have no fetcher yet, and a file is uploaded rather than linked. The request is all-or-nothing — a failure to index leaves the knowledge base exactly as it was, at status error.
 // @Tags         Knowledge Base
 // @Accept       json
 // @Accept       multipart/form-data
@@ -493,8 +494,18 @@ func decodeUploadedSources(w http.ResponseWriter, r *http.Request) ([]models.New
 		return nil, false
 	}
 
+	// The files that passed the cheap checks, extracted together below: an image
+	// takes the model several seconds.
+	type upload struct {
+		index int
+		name  string
+		title string
+		data  []byte
+		text  string
+		err   error
+	}
 	var (
-		entries   = make([]models.NewKnowledgeBaseSource, 0, len(files))
+		uploads   []*upload
 		fieldErrs []types.FieldError
 	)
 	for i, header := range files {
@@ -540,33 +551,54 @@ func decodeUploadedSources(w http.ResponseWriter, r *http.Request) ([]models.New
 			return nil, false
 		}
 
-		text, err := knowledgebases.ExtractText(header.Filename, data)
-		if err != nil {
-			// A file this server cannot read is the caller's to fix — a wrong
-			// format, an empty document, a scan with no text layer — so it reads
-			// as a field error naming the file rather than as a server failure.
-			if errors.Is(err, knowledgebases.ErrUnsupportedFileType) ||
-				errors.Is(err, knowledgebases.ErrNoExtractableText) ||
-				errors.Is(err, knowledgebases.ErrExtractedTextTooLong) {
-				fieldErrs = append(fieldErrs, types.FieldError{
-					Field:   field,
-					Message: fmt.Sprintf("%s: %s", header.Filename, extractionMessage(err)),
-				})
-				continue
-			}
-			log.Printf("add knowledge base sources: extracting %q failed: %v", header.Filename, err)
-			writeJSON(w, http.StatusInternalServerError, models.APIResponse{
+		uploads = append(uploads, &upload{index: i, name: header.Filename, title: title, data: data})
+	}
+
+	var wg sync.WaitGroup
+	for _, u := range uploads {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u.text, u.err = knowledgebases.ExtractText(u.name, u.data)
+		}()
+	}
+	wg.Wait()
+
+	entries := make([]models.NewKnowledgeBaseSource, 0, len(uploads))
+	for _, u := range uploads {
+		if u.err == nil {
+			entries = append(entries, models.NewKnowledgeBaseSource{
+				Type:  models.KnowledgeBaseSourceTypeFile,
+				Title: u.title,
+				Text:  u.text,
+			})
+			continue
+		}
+		// A file this server cannot read is the caller's to fix — a wrong
+		// format, an empty document, a scan with no text layer — so it reads
+		// as a field error naming the file rather than as a server failure.
+		if errors.Is(u.err, knowledgebases.ErrUnsupportedFileType) ||
+			errors.Is(u.err, knowledgebases.ErrNoExtractableText) ||
+			errors.Is(u.err, knowledgebases.ErrExtractedTextTooLong) {
+			fieldErrs = append(fieldErrs, types.FieldError{
+				Field:   fmt.Sprintf("%s[%d]", models.KnowledgeBaseUploadFilesFormField, u.index),
+				Message: fmt.Sprintf("%s: %s", u.name, extractionMessage(u.err)),
+			})
+			continue
+		}
+		log.Printf("add knowledge base sources: extracting %q failed: %v", u.name, u.err)
+		if errors.Is(u.err, knowledgebases.ErrImageReadFailed) {
+			writeJSON(w, http.StatusBadGateway, models.APIResponse{
 				Success: false,
-				Message: "failed to extract text from the uploaded file",
+				Message: fmt.Sprintf("%s: %s", u.name, knowledgebases.ErrImageReadFailed.Error()),
 			})
 			return nil, false
 		}
-
-		entries = append(entries, models.NewKnowledgeBaseSource{
-			Type:  models.KnowledgeBaseSourceTypeFile,
-			Title: title,
-			Text:  text,
+		writeJSON(w, http.StatusInternalServerError, models.APIResponse{
+			Success: false,
+			Message: fmt.Sprintf("%s: failed to extract text from the uploaded file", u.name),
 		})
+		return nil, false
 	}
 
 	if len(fieldErrs) > 0 {

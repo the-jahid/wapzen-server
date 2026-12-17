@@ -136,6 +136,8 @@ func main() {
 		Dimension: cfg.PineconeIndexDimension,
 	})
 	knowledgeBaseIndexer := knowledgebases.NewIndexer(knowledgeBasesRepo, knowledgeEmbedder, knowledgeVectors)
+	// Uploaded images are read by a vision model on the same key.
+	knowledgebases.SetImageReader(knowledgebases.NewOpenAIImageReader(cfg.OpenAIAPIKey))
 	knowledgeBaseRetriever := knowledgebases.NewRetriever(knowledgeEmbedder, knowledgeVectors)
 	if knowledgeBaseIndexer.Enabled() {
 		log.Printf("knowledge base indexing enabled: %s -> pinecone index %q (%d dimensions)",
